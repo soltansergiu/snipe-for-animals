@@ -16,7 +16,8 @@
 --   set it to the path the console dump shows and auto-shoot fires it.
 --
 -- Idempotent: re-running the file unloads the previous version first.
--- Unload: click the X on the panel, or call getgenv().UnloadChristmasSnipe().
+-- Close: TERMINATE button on the panel = permanent (blocks re-load this session);
+--       getgenv().UnloadChristmasSnipe() or _G.UnloadChristmasSnipe() = temporary unload.
 
 ----------------------------------------------------------------------------
 -- CONFIG -- edit after the first run, then re-execute
@@ -59,6 +60,8 @@ end
 
 if getgenv and getgenv().UnloadChristmasSnipe then
   pcall(getgenv().UnloadChristmasSnipe)
+elseif _G and _G.UnloadChristmasSnipe then
+  pcall(_G.UnloadChristmasSnipe)
 end
 
 local Players           = game:GetService("Players")
@@ -551,6 +554,11 @@ dumpRemotes(ReplicatedStorage, "RS")
 dumpRemotes(Workspace, "WS")
 print("[christmas_snipe] ready -- RightShift toggles UI, E auto-aim, F fly, N noclip")
 
-getgenv().UnloadChristmasSnipe = function() unload(false) end
-getgenv().TerminateChristmasSnipe = function() unload(true) end
-getgenv().ChristmasSnipeLoaded = true
+if getgenv then
+  getgenv().UnloadChristmasSnipe = function() unload(false) end
+  getgenv().TerminateChristmasSnipe = function() unload(true) end
+  getgenv().ChristmasSnipeLoaded = true
+else
+  _G.UnloadChristmasSnipe = function() unload(false) end
+  _G.TerminateChristmasSnipe = function() unload(true) end
+end

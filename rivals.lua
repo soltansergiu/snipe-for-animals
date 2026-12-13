@@ -1,14 +1,16 @@
 -- rivals.lua
 -- JJSploit script for Roblox "RIVALS" (by Nosniy Games) -- silent aim + player ESP.
 --
--- Silent aim method (grounded on the public open-source Rivals silent aim):
---   Rivals' gun code calls ReplicatedStorage.Modules.Utility.Raycast(...) for its
---   shot raycasts; the 4th argument is 999 for shots and argument 3 is the ray
---   endpoint. We replace utility.Raycast with a wrapper that rewrites argument 3
---   to the best target's head position when the shot flag is present. The client
---   owns the raycast, so the server accepts the result as a normal hit.
---   Fallback (only if that module is missing): a __namecall hook that rewrites
---   hit-like arguments on shoot-named remotes.
+-- Silent aim method (grounded on the current public open-source RIVALS method):
+--   RIVALS' gun code calls ReplicatedStorage.Modules.Utility.Raycast(...) with
+--   argument 4 == 999 for the shot raycast; argument 3 is the ray endpoint.
+--   The gun code holds Raycast in a captured local, so a plain table-field
+--   patch is NOT enough: the wrapper is installed with hookfunction() on the
+--   function object itself (falls back to the table patch, then to a
+--   __namecall remote hook). Only call sites whose debug.traceback matches
+--   ClientFighter/StartShooting/Gun (and NOT Tracers/ReplicatedController)
+--   are rewritten -- tracers keep drawing straight, the hit redirects.
+--   A Cam Lock toggle is included as a guaranteed client-side fallback.
 --
 -- ESP: chams (Highlight, visible through walls) + nameplates with
 --   name / health bar / distance / current weapon.
@@ -35,6 +37,9 @@ local SHOOT_MAGIC       = 999
 local ENDPOINT_INDEX    = 3        -- this argument is rewritten to the target head
 -- generic remote fallback only used if the Utility module hook fails:
 local REMOTE_NAME_PATTERNS = { "shoot", "fire", "gun", "shot", "bullet", "hit" }
+-- call-site filter for the shot raycast (values from the public method):
+local TRACEBACK_REQUIRE = { "ClientFighter", "StartShooting", "Gun" }
+local TRACEBACK_EXCLUDE = { "ReplicatedController", "Tracers" }
 local TOGGLE_UI_KEY     = Enum.KeyCode.RightShift
 
 ----------------------------------------------------------------------------
@@ -78,9 +83,10 @@ local gui, panel, statusLabel
 local conns      = {}
 local snow       = {}
 local espObjs    = {}   -- player -> esp record
-local flags      = { silent = true, wallcheck = true, teamcheck = true, esp = true, chams = true }
+local flags      = { silent = true, wallcheck = true, teamcheck = true, camlock = false, esp = true, chams = true }
 local fovPx      = FOV_DEFAULT
 local lastEspScan = 0
+local aimStats   = { seen = 0, hit = 0, blockedSample = nil }  -- F9/panel telemetry
 local unload     -- forward declaration
 
 local function trackConn(c) table.insert(conns, c); return c end
@@ -161,9 +167,53 @@ local function currentTarget()
 end
 
 ----------------------------------------------------------------------------
--- SILENT AIM #1 -- hook ReplicatedStorage.Modules.Utility.Raycast  (primary)
+-- SILENT AIM #1 -- hook Utility.Raycast (hookfunction > table patch)
 ----------------------------------------------------------------------------
-local raycastHook = { utility = nil, original = nil }
+local raycastHook = { utility = nil, original = nil, targetFn = nil, viaHookFn = false }
+
+local function traceMatches(tb)
+  for _, s in ipairs(TRACEBACK_REQUIRE) do
+    if not string.find(tb, s, 1, true) then return false end
+  end
+  for _, s in ipairs(TRACEBACK_EXCLUDE) do
+    if string.find(tb, s, 1, true) then return false end
+  end
+  return true
+end
+
+local function raycastWrapper(...)
+  local args = pack(...)
+  if flags.silent and args.n >= SHOOT_ARG_INDEX and args[SHOOT_ARG_INDEX] == SHOOT_MAGIC then
+    aimStats.seen = aimStats.seen + 1
+    local allow = true
+    if type(debug) == "table" and type(debug.traceback) == "function" then
+      local okTB, tb = pcall(debug.traceback)
+      if okTB and type(tb) == "string" then
+        allow = traceMatches(tb)
+        if not allow and not aimStats.blockedSample then
+          aimStats.blockedSample = string.sub(tb, 1, 240)
+          print("[rivals] shot blocked by traceback filter -- sample:\n" .. aimStats.blockedSample)
+        end
+      end
+    end
+    if allow then
+      local target = currentTarget()
+      if target then
+        local head = pickHitPart(target.Character)
+        if head then
+          args[ENDPOINT_INDEX] = head.Position  -- grounded: arg 3 = shot ray endpoint
+          aimStats.hit = aimStats.hit + 1
+          if aimStats.hit % 10 == 1 then
+            local cam = Workspace.CurrentCamera
+            local d = cam and math.floor((head.Position - cam.CFrame.Position).Magnitude + 0.5) or 0
+            print("[rivals] shot #" .. aimStats.hit .. " -> " .. target.Name .. " (" .. d .. " studs)")
+          end
+        end
+      end
+    end
+  end
+  return raycastHook.original(unpack(args, 1, args.n))
+end
 
 local function installRaycastHook()
   local utilModule = ReplicatedStorage:FindFirstChild("Modules")
@@ -175,24 +225,21 @@ local function installRaycastHook()
     return false, "Utility.Raycast is not a function"
   end
   raycastHook.utility = mod
-  raycastHook.original = mod.Raycast
-  local okW = pcall(function()
-    mod.Raycast = function(...)
-      local args = pack(...)
-      if flags.silent and args.n >= SHOOT_ARG_INDEX and args[SHOOT_ARG_INDEX] == SHOOT_MAGIC then
-        local target = currentTarget()
-        if target then
-          local head = pickHitPart(target.Character)
-          if head then
-            args[ENDPOINT_INDEX] = head.Position  -- grounded: arg 3 = shot ray endpoint
-          end
-        end
-      end
-      return raycastHook.original(unpack(args, 1, args.n))
+  -- path 1: hookfunction on the function object -- survives the captured local
+  if type(hookfunction) == "function" then
+    raycastHook.targetFn = mod.Raycast
+    local okH, old = pcall(hookfunction, mod.Raycast, raycastWrapper)
+    if okH and type(old) == "function" then
+      raycastHook.original = old
+      raycastHook.viaHookFn = true
+      return true, "hookfunction"
     end
-  end)
-  if not okW then return false, "Utility table is read-only" end
-  return true, "hook installed"
+  end
+  -- path 2: plain table-field patch (the old method; gun may bypass it)
+  raycastHook.original = mod.Raycast
+  local okW = pcall(function() mod.Raycast = raycastWrapper end)
+  if okW then return true, "table field (gun may bypass this)" end
+  return false, "Utility table is read-only"
 end
 
 ----------------------------------------------------------------------------
@@ -491,15 +538,16 @@ local function buildGui()
   makeButton("Silent Aim",  66,  function() return flags.silent end,    function(v) flags.silent = v end)
   makeButton("Wall Check",  98,  function() return flags.wallcheck end, function(v) flags.wallcheck = v end)
   makeButton("Team Check", 130,  function() return flags.teamcheck end, function(v) flags.teamcheck = v end)
-  makeSlider("FOV", 166, 30, 300, fovPx, function(v) fovPx = v end)
+  makeButton("Cam Lock",   162,  function() return flags.camlock end,   function(v) flags.camlock = v end)
+  makeSlider("FOV", 198, 30, 300, fovPx, function(v) fovPx = v end)
 
-  makeSection("ESP", 204)
-  makeButton("Player ESP",  222, function() return flags.esp end,   function(v) flags.esp = v end)
-  makeButton("Chams",       254, function() return flags.chams end, function(v) flags.chams = v end)
+  makeSection("ESP", 228)
+  makeButton("Player ESP",  246, function() return flags.esp end,   function(v) flags.esp = v end)
+  makeButton("Chams",       278, function() return flags.chams end, function(v) flags.chams = v end)
 
   statusLabel = Instance.new("TextLabel")
   statusLabel.Size = UDim2.new(1, -24, 0, 18)
-  statusLabel.Position = UDim2.new(0, 12, 0, 296)
+  statusLabel.Position = UDim2.new(0, 12, 0, 316)
   statusLabel.BackgroundTransparency = 1
   statusLabel.Text = "loaded -- RightShift toggles this panel"
   statusLabel.Font = Enum.Font.Gotham
@@ -510,7 +558,7 @@ local function buildGui()
 
   local term = Instance.new("TextButton")
   term.Size = UDim2.new(1, -24, 0, 34)
-  term.Position = UDim2.new(0, 12, 0, 320)
+  term.Position = UDim2.new(0, 12, 0, 338)
   term.BackgroundColor3 = C_RED
   term.Text = "TERMINATE  (closes permanently)"
   term.Font = Enum.Font.GothamBlack
@@ -669,11 +717,8 @@ local function refreshEsp()
   -- status line
   if statusLabel then
     local tgt = currentTarget()
-    if tgt then
-      statusLabel.Text = "target: " .. tgt.Name .. "  (RightShift hides panel)"
-    else
-      statusLabel.Text = "no target in FOV  (RightShift hides panel)"
-    end
+    local who = tgt and tgt.Name or "no target"
+    statusLabel.Text = string.format("aim %d/%d  --  %s", aimStats.hit, aimStats.seen, who)
   end
 end
 
@@ -698,8 +743,21 @@ local function snowStep(dt)
   end
 end
 
+local function camlockStep()
+  if not flags.camlock then return end
+  local cam = Workspace.CurrentCamera
+  if not cam then return end
+  local tgt = currentTarget()
+  if not tgt then return end
+  local head = pickHitPart(tgt.Character)
+  if head then
+    cam.CFrame = CFrame.new(cam.CFrame.Position, head.Position)
+  end
+end
+
 local function onRender(dt)
   snowStep(dt)
+  camlockStep()
   updateFovRing()
   local now = tick()
   if (now - lastEspScan) > ESP_REFRESH_SEC then
@@ -734,7 +792,11 @@ unload = function(permanent)
   snow = {}
   if gui and gui.Parent then pcall(function() gui:Destroy() end) end
   -- restore silent-aim hooks
-  if raycastHook.utility and raycastHook.original then
+  flags.silent = false
+  flags.camlock = false
+  if raycastHook.viaHookFn and raycastHook.targetFn and raycastHook.original and type(hookfunction) == "function" then
+    pcall(hookfunction, raycastHook.targetFn, raycastHook.original)
+  elseif raycastHook.utility and raycastHook.original then
     pcall(function() raycastHook.utility.Raycast = raycastHook.original end)
   end
   if namecallHook.ok then
@@ -774,7 +836,7 @@ trackConn(RunService.RenderStepped:Connect(onRender))
 
 local hookOk, hookMsg = installRaycastHook()
 if hookOk then
-  notify("silent aim: Utility.Raycast hook installed")
+  notify("silent aim: Utility.Raycast hook via " .. tostring(hookMsg))
 else
   notify("raycast hook failed: " .. tostring(hookMsg))
   local ok2, msg2 = installNamecallHook()
